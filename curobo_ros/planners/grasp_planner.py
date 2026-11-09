@@ -18,8 +18,11 @@ on the node's shared MotionPlanner. Restored from will-44's GraspPlanner
 - with ``pose_goal_selection: minimal_motion`` the APPROACH leg is a joint-space
   plan to the approach IK solution nearest the start, over every candidate
   (cuRobo's goes wherever its random IK seeds land); GRASP and LIFT stay
-  cuRobo's linear legs. When a leg fails or fails its check, the next nearest
-  approach solution is tried;
+  cuRobo's linear legs. The candidates go in order of how far their gripper stays
+  from the world on these legs (planners/grasp_selection.py), those closer than
+  ``grasp_min_clearance`` left out; each candidate's nearest approach solution
+  first, then the next nearest of each, the IK run when a candidate is first reached.
+  When a leg fails or fails its check, the next candidate is tried;
 - on a robot with more than one tool frame, ``grasp_tool_frames`` grasp together
   (candidate g of each) and ``hold_tool_frames`` hold (planners/hold.py): the same
   legs, the holding arms frozen in every leg and every leg re-checked.
@@ -42,7 +45,7 @@ from curobo_msgs.action import GraspPlan
 
 from curobo_ros.core.time_dilation import check_factor, dilate
 
-from . import hold, minimal_motion
+from . import grasp_selection, hold, minimal_motion
 
 LEGS = ("approach", "grasp", "lift")
 # minimal_motion: approach solutions tried per attempt, nearest first.
@@ -136,37 +139,39 @@ class GraspPlanner:
 
     def _plan_minimal_motion(self, start_state, goal, frame):
         """
-        APPROACH: joint-space plan to an approach IK solution, nearest the start
-        first, over every candidate. GRASP and LIFT: cuRobo's linear legs from there
-        (its plan_grasp steps 3 and 4). A solution whose legs fail to plan or fail the
-        checks gives way to the next one. Returns the plan_grasp result fields
-        ``_legs`` reads.
+        APPROACH: joint-space plan to an approach IK solution, the candidates in the
+        order _select gives, each one's nearest solution first. GRASP and LIFT: cuRobo's
+        linear legs from there (its plan_grasp steps 3 and 4). A solution whose legs
+        fail to plan or fail the checks gives way to the next candidate. Returns the
+        plan_grasp result fields ``_legs`` reads.
         """
         mp = self.motion_planner
+        started = time.monotonic()
         out = SimpleNamespace(success=torch.tensor([False]), status="", goalset_index=None)
-        found = []
-        for i in range(len(goal.grasp_candidates)):
+        n = len(goal.grasp_candidates)
+        order, status = self._select(start_state, {frame: [
+            self._targets(goal, i, frame) for i in range(n)]}, goal)
+        if not order:
+            out.status = status
+            return out
+
+        def solve(i):
             p, q = self._targets(goal, i, frame)["approach"]
             approach = GoalToolPose.from_poses({frame: Pose.from_list(p + q)})
-            solutions, distance, margin = minimal_motion.ik_solutions(mp, approach, start_state)
-            found.append((solutions, distance, margin, [i] * solutions.shape[0]))
-        solutions, distance, margin = (torch.cat([f[k] for f in found]) for k in range(3))
-        candidate = [i for f in found for i in f[3]]
-        if solutions.shape[0] == 0:
-            out.status = "minimal_motion: the IK found no approach solution"
-            return out
+            return minimal_motion.ik_solutions(mp, approach, start_state)
+
         planner = getattr(self.node, 'joint_space_motion_planner', None) or mp
         max_attempts = max(1, int(self.node.get_parameter('max_attempts').value))
         failures = []
-        for tried, k in enumerate(minimal_motion.nearest_first(solutions, distance, GRASP_TRIES), 1):
-            goal_index = candidate[k]
-            where = f"grasp candidate {goal_index}, approach IK solution {tried} of {solutions.shape[0]}"
+        for tried, goal_index, k, solutions, distance, margin in self._attempts(order, solve, started,
+                                                                                failures):
+            where = f"grasp candidate {goal_index}, approach IK solution {k + 1} of {solutions.shape[0]}"
             legs = self._plan_legs(planner, solutions[k], start_state, goal, goal_index, frame,
                                    max_attempts)
             problem = legs if isinstance(legs, str) else self._check(
                 self._legs(legs, goal), start_state, goal, goal_index, frame)
             if problem is not None:
-                failures.append(f"{tried}: {problem}")
+                failures.append(f"{tried}: candidate {goal_index}: {problem}")
                 self.node.get_logger().warn(f"minimal_motion: {where}: {problem}, trying the next one")
                 continue
             self.node.get_logger().info(
@@ -174,15 +179,77 @@ class GraspPlanner:
                 f"{float(margin[k]):.2f} rad from the nearest limit")
             legs.success = torch.tensor([True])
             legs.goalset_index = torch.tensor([goal_index])
+            self._log_timing("planned")
             return legs
         out.status = ("minimal_motion: no approach solution planned ("
                       + ("; ".join(failures) or "none clear of the limits") + ")")
+        self._log_timing("failed")
         return out
+
+    def _select(self, start_state, frame_targets, goal):
+        """The candidates to try, the clearest gripper first (planners/grasp_selection.py),
+        and a status for when none is left."""
+        legs = [] if not goal.plan_approach_to_grasp else (
+            ["grasp", "lift"] if goal.plan_grasp_to_lift else ["grasp"])
+        minimum = float(self.node.get_parameter('grasp_min_clearance').value)
+        started = time.monotonic()
+        order, values = grasp_selection.rank(
+            self.motion_planner, start_state, frame_targets, legs, minimum)
+        self._timing = {"selection": time.monotonic() - started, "ik": 0.0, "approach": 0.0,
+                        "grasp": 0.0, "lift": 0.0, "tries": 0}
+        listed = ", ".join(f"{i}: {1000 * values[i]:.1f}" for i in sorted(
+            range(len(values)), key=lambda i: -values[i]))
+        self.node.get_logger().info(
+            f"grasp selection: {len(order)} of {len(values)} candidates' grippers clear the world by "
+            f">= {1000 * minimum:.1f} mm on their legs (candidate: mm, {listed})")
+        best = max(range(len(values)), key=lambda i: values[i])
+        return order, (f"grasp selection: no candidate's gripper clears the world by "
+                       f"{1000 * minimum:.1f} mm on its legs (best: candidate {best}, "
+                       f"{1000 * values[best]:.1f} mm)")
+
+    def _log_timing(self, outcome):
+        t = getattr(self, "_timing", None)
+        if t:
+            self.node.get_logger().info(
+                f"minimal_motion timing ({outcome}, {t['tries']} approach solution(s) tried): "
+                f"selection {t['selection']:.2f} s, IK {t['ik']:.2f} s, approach {t['approach']:.2f} s, "
+                f"grasp {t['grasp']:.2f} s, lift {t['lift']:.2f} s")
+
+    def _attempts(self, order, solve, started, failures):
+        """(tried, candidate, solution index, solutions, distance, margin) to plan, at most
+        GRASP_TRIES: round r takes each candidate's r-th nearest approach IK solution, the
+        candidates in ``order``; ``solve(candidate)`` (minimal_motion.ik_solutions) runs when
+        a candidate is first reached. Stops when planning_time_budget is spent."""
+        found = {}
+        tried = 0
+        for r in range(minimal_motion.MAX_CANDIDATES):
+            for g in order:
+                if tried == GRASP_TRIES:
+                    return
+                if tried and not hold.budget_left(self.node, started):
+                    failures.append("planning_time_budget spent")
+                    return
+                if g not in found:
+                    t0 = time.monotonic()
+                    solutions, distance, margin = solve(g)
+                    self._timing["ik"] += time.monotonic() - t0
+                    found[g] = (solutions, distance, margin,
+                                list(minimal_motion.nearest_first(solutions, distance)))
+                    if not found[g][3]:
+                        failures.append(f"candidate {g}: no approach IK solution clear of the limits")
+                solutions, distance, margin, nearest = found[g]
+                if r < len(nearest):
+                    tried += 1
+                    self._timing["tries"] = tried
+                    yield tried, g, nearest[r], solutions, distance, margin
 
     def _plan_legs(self, planner, q, start_state, goal, goal_index, frame, max_attempts):
         """APPROACH to ``q``, then the linear legs. The plan_grasp result fields, or
         what failed."""
+        timing = getattr(self, "_timing", None) or {}
+        t0 = time.monotonic()
         approach = minimal_motion.plan_to(planner, q, start_state, max_attempts)
+        timing["approach"] = timing.get("approach", 0.0) + time.monotonic() - t0
         if not minimal_motion.succeeded(approach):
             return "approach leg failed (no joint-space plan)"
         out = SimpleNamespace(success=torch.tensor([False]), status="", goalset_index=None)
@@ -196,8 +263,10 @@ class GraspPlanner:
         last = approach
         for leg, axis, in_tool_frame in legs:
             p, q_target = targets[leg]
+            t0 = time.monotonic()
             result = self._linear(frame, Pose.from_list(p + q_target), axis, in_tool_frame,
                                   self._last(last))
+            timing[leg] = timing.get(leg, 0.0) + time.monotonic() - t0
             if not minimal_motion.succeeded(result):
                 return f"{leg} leg failed ({self._why(result)})"
             self._keep(out, leg, result)
@@ -303,41 +372,36 @@ class GraspPlanner:
         """
         APPROACH: joint-space plan to an IK solution of every grasping frame's approach
         pose of candidate g (the holding frames at their current pose, their joints at
-        their start), nearest the start first, over every g. GRASP and LIFT: linear legs
+        their start), the candidates in the order _select gives. GRASP and LIFT: linear legs
         on the grasping frames, the holding ones weighted along the path. The holding
         joints are frozen and every leg re-checked (planners/hold.py).
         """
         mp = self.motion_planner
         out = SimpleNamespace(success=torch.tensor([False]), status="", goalset_index=None)
         held_poses = hold.current_poses(mp, start_state, holding)
-        found = []
-        for g in range(g_count):
+        order, status = self._select(start_state, {f: [
+            self._targets(goal, g, f, cand[f][g]) for g in range(g_count)] for f in grasping}, goal)
+        if not order:
+            out.status = status
+            return out
+
+        def solve(g):
             poses = {f: Pose.from_list(sum(self._targets(goal, g, f, cand[f][g])["approach"], []))
                      for f in grasping}
             poses.update(held_poses)
-            solutions, distance, margin = minimal_motion.ik_solutions(
-                mp, hold.goal(mp, poses), start_state, frozen)
-            found.append((solutions, distance, margin, [g] * solutions.shape[0]))
-        solutions, distance, margin = (torch.cat([f[k] for f in found]) for k in range(3))
-        candidate = [g for f in found for g in f[3]]
-        if solutions.shape[0] == 0:
-            out.status = "minimal_motion: the IK found no approach solution"
-            return out
+            return minimal_motion.ik_solutions(mp, hold.goal(mp, poses), start_state, frozen)
+
         planner = getattr(self.node, 'joint_space_motion_planner', None) or mp
         max_attempts = max(1, int(self.node.get_parameter('max_attempts').value))
         failures = []
-        for tried, k in enumerate(minimal_motion.nearest_first(solutions, distance, GRASP_TRIES), 1):
-            if tried > 1 and not hold.budget_left(self.node, started):
-                failures.append("planning_time_budget spent")
-                break
-            g = candidate[k]
-            where = f"grasp candidate {g}, approach IK solution {tried} of {solutions.shape[0]}"
+        for tried, g, k, solutions, distance, margin in self._attempts(order, solve, started, failures):
+            where = f"grasp candidate {g}, approach IK solution {k + 1} of {solutions.shape[0]}"
             legs = self._plan_legs_frames(planner, solutions[k], start_state, goal, g, cand, grasping,
                                           holding, held_poses, frozen, max_attempts)
             problem = legs if isinstance(legs, str) else self._check_frames(
                 self._legs(legs, goal), start_state, goal, g, cand, grasping)
             if problem is not None:
-                failures.append(f"{tried}: {problem}")
+                failures.append(f"{tried}: candidate {g}: {problem}")
                 self.node.get_logger().warn(f"minimal_motion: {where}: {problem}, trying the next one")
                 continue
             self.node.get_logger().info(
@@ -346,9 +410,11 @@ class GraspPlanner:
                 f"{float(margin[k]):.2f} rad from the nearest limit")
             legs.success = torch.tensor([True])
             legs.goalset_index = torch.tensor([g])
+            self._log_timing("planned")
             return legs
         out.status = ("minimal_motion: no approach solution planned ("
                       + ("; ".join(failures) or "none clear of the limits") + ")")
+        self._log_timing("failed")
         return out
 
     def _plan_legs_frames(self, planner, q, start_state, goal, g, cand, grasping, holding,
@@ -356,8 +422,11 @@ class GraspPlanner:
         """APPROACH to ``q``, then the linear legs, each frozen and re-checked. The
         plan_grasp result fields, or what failed."""
         mp = self.motion_planner
+        timing = getattr(self, "_timing", None) or {}
+        t0 = time.monotonic()
         approach = hold.finish(mp, minimal_motion.plan_to(planner, q, start_state, max_attempts),
                                start_state, frozen)
+        timing["approach"] = timing.get("approach", 0.0) + time.monotonic() - t0
         if not minimal_motion.succeeded(approach):
             return f"approach leg failed ({getattr(approach, 'status', 'no joint-space plan')})"
         out = SimpleNamespace(success=torch.tensor([False]), status="", goalset_index=None)
@@ -372,7 +441,9 @@ class GraspPlanner:
             poses = {f: Pose.from_list(sum(self._targets(goal, g, f, cand[f][g])[leg], []))
                      for f in grasping}
             start = self._end(last)
+            t0 = time.monotonic()
             result = self._linear_frames(poses, held_poses, axis, in_tool_frame, start, frozen)
+            timing[leg] = timing.get(leg, 0.0) + time.monotonic() - t0
             if not minimal_motion.succeeded(result):
                 return f"{leg} leg failed ({getattr(result, 'status', None) or self._why(result)})"
             self._keep_plan(out, leg, result)

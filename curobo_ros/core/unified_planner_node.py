@@ -192,6 +192,10 @@ class UnifiedPlannerNode(Node):
         # How hard GRASP and LIFT are held on their line: cuRobo's weight on the off-line
         # directions along the leg (linear_motion's non_terminal_scale).
         self.declare_parameter('grasp_line_weight', 1.0)
+        # Candidates whose gripper (fingers, camera: the spheres rigid with the tool) comes
+        # closer than this (m) to the world on their legs are not planned
+        # (planners/grasp_selection.py); 0 leaves out only those that touch it.
+        self.declare_parameter('grasp_min_clearance', 0.0)
         # How a pose goal (classic planner) and the grasp approach pick their joint
         # configuration: 'planner' takes whichever IK solution cuRobo converges to;
         # 'minimal_motion' takes the IK solution nearest the start, clear of the
