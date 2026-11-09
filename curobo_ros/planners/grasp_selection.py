@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Grasp candidates ranked by how far their gripper stays from the world.
+Grasp candidates whose gripper stays clear of the world.
 
 A candidate whose gripper (fingers at their current opening, wrist camera, every
 collision sphere rigid with the tool frame) touches the world on its legs cannot
@@ -109,8 +109,8 @@ def clearance(mp, spheres, positions, quaternions):
 
 
 def rank(mp, start_state, frame_targets, legs, min_clearance):
-    """Candidates whose gripper clears the world by at least ``min_clearance``, the
-    clearest first, and every candidate's clearance.
+    """Candidates whose gripper clears the world by at least ``min_clearance`` (the
+    clearest first) and every candidate's clearance.
 
     ``frame_targets`` maps each grasping frame to its candidates' leg end poses (one
     dict per candidate, as GraspPlanner._targets gives); a candidate's clearance is the
