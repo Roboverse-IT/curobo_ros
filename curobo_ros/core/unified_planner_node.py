@@ -196,6 +196,9 @@ class UnifiedPlannerNode(Node):
         # closer than this (m) to the world on their legs are not planned
         # (planners/grasp_selection.py); 0 leaves out only those that touch it.
         self.declare_parameter('grasp_min_clearance', 0.0)
+        # plan_pose attempts of a linear grasp/lift leg (cuRobo's plan_grasp: 5). A leg that
+        # fails costs every attempt (Orin: ~6 s each) before the next candidate is tried.
+        self.declare_parameter('grasp_line_attempts', 5)
         # How a pose goal (classic planner) and the grasp approach pick their joint
         # configuration: 'planner' takes whichever IK solution cuRobo converges to;
         # 'minimal_motion' takes the IK solution nearest the start, clear of the

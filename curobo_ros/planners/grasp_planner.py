@@ -464,7 +464,8 @@ class GraspPlanner:
         mp.update_tool_pose_criteria(criteria)
         mp.disable_link_collision(links)
         try:
-            planned = mp.plan_pose(hold.goal(mp, {**poses, **held_poses}), start)
+            planned = mp.plan_pose(hold.goal(mp, {**poses, **held_poses}), start,
+                                   max_attempts=self._line_attempts())
             return hold.finish(mp, planned, start, frozen)
         finally:
             mp.enable_link_collision(links)
@@ -508,10 +509,16 @@ class GraspPlanner:
         mp.disable_link_collision(links)
         try:
             return mp.plan_pose(GoalToolPose.from_poses(
-                {frame: pose}, ordered_tool_frames=[frame], num_goalset=1), start)
+                {frame: pose}, ordered_tool_frames=[frame], num_goalset=1), start,
+                max_attempts=self._line_attempts())
         finally:
             mp.enable_link_collision(links)
             mp.update_tool_pose_criteria({frame: ToolPoseCriteria()})
+
+    def _line_attempts(self) -> int:
+        """plan_pose attempts of a linear leg (grasp_line_attempts; cuRobo's plan_grasp: 5)."""
+        return max(1, int(self.node.get_parameter('grasp_line_attempts').value)) if self.node.has_parameter(
+            'grasp_line_attempts') else 5
 
     def _last(self, result) -> JointState:
         """The last planned state of a leg, on the active joints."""
