@@ -28,8 +28,8 @@ def ik_solutions(mp, goal, start_state, hold=()):
     """
     IK solutions of ``goal``: (solutions [N, dof], distance [N], margin [N]).
 
-    The IK runs twice with its configured number of seeds (its own random ones,
-    then seeds around the start), so its CUDA graph keeps its shape. ``distance``
+    The IK runs twice with its configured number of seeds (random ones, then seeds
+    around the start: ik_seeds), so its CUDA graph keeps its shape. ``distance``
     is from the start, inf for a solution within LIMIT_MARGIN of a limit. The
     joints ``hold`` (planned-joint indices of the arms that hold, whose goal is
     their current pose) keep their start values.
@@ -39,13 +39,9 @@ def ik_solutions(mp, goal, start_state, hold=()):
     low, high = (limit.view(-1)[:dof].to(start)
                  for limit in mp.kinematics.get_joint_limits().position)
     n = mp.ik_solver.config.num_seeds
-    noise = torch.randn(
-        (n, dof), generator=torch.Generator(device=start.device).manual_seed(0),
-        device=start.device, dtype=start.dtype) * SEED_NOISE
-    noise[0] = 0.0
-    near = torch.maximum(torch.minimum(start + noise, high), low).view(1, n, dof)
+    spread, near = ik_seeds(start, low, high, n, hold)
     found = []
-    for seeds in (None, near):
+    for seeds in (spread, near):
         ik = mp.ik_solver.solve_pose(
             goal, current_state=start_state, seed_config=seeds, return_seeds=n)
         solved = ik.solution.reshape(-1, ik.solution.shape[-1])[ik.success.view(-1)]
@@ -64,6 +60,31 @@ def ik_solutions(mp, goal, start_state, hold=()):
     distance = (solutions - start).norm(dim=-1)
     distance[margin < LIMIT_MARGIN] = float('inf')
     return solutions, distance, margin
+
+
+def ik_seeds(start, low, high, n, hold=()):
+    """
+    (random seeds or None, seeds around the start), each [1, n, dof] for ``n`` IK seeds.
+
+    Without ``hold`` the random ones are cuRobo's own (None). With it, the joints in
+    ``hold`` start at their start values in both: seeded anywhere else, an arm that
+    holds rarely comes back to its pose, and the IK drops the solution although
+    ik_solutions sets those joints back to the start anyway.
+    """
+    dof = start.shape[-1]
+    generator = torch.Generator(device=start.device).manual_seed(0)
+    noise = torch.randn((n, dof), generator=generator, device=start.device,
+                        dtype=start.dtype) * SEED_NOISE
+    noise[0] = 0.0
+    hold = list(hold)
+    noise[:, hold] = 0.0
+    near = torch.maximum(torch.minimum(start + noise, high), low).view(1, n, dof)
+    if not hold:
+        return None, near
+    spread = low + (high - low) * torch.rand(
+        (n, dof), generator=generator, device=start.device, dtype=start.dtype)
+    spread[:, hold] = start.view(-1)[hold]
+    return spread.view(1, n, dof), near
 
 
 def nearest_first(solutions, distance, limit=MAX_CANDIDATES):
