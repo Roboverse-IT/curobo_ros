@@ -51,6 +51,8 @@ There is no world floor added automatically at startup: if you want a ground pla
 | `sparse_voxel_publish_rate` | `7.0` | Publish rate (Hz) of `/unified_planner/voxel_grid_sparse`; `<= 0` disables | Startup |
 | `push_esdf_to_solvers` | `true` | Diagnostic toggle — `false` withholds the camera ESDF from the solvers and disables camera-based avoidance | Runtime |
 | `max_goalset` | `1` | Goal-set size the MotionPlanner is built for; `plan_grasp` needs at least its number of candidates | Build-time |
+| `num_trajopt_seeds` | `12` | Trajectories the MotionPlanner optimizes in parallel per plan; plan time grows with it (Orin: 12 -> 5.8 s, 4 -> 2.0 s) | Build-time |
+| `num_ik_seeds` | `32` | IK seeds per solve | Build-time |
 | `joint_space_own_planner` | `false` | Joint-space plans on their own MotionPlanner. In cuRobo v0.8.0 a joint-space problem breaks the next pose or grasp problem on the same planner (with CUDA graphs the process crashes; without, a grasp leg that does not move is reported as success). Costs a second solver set on the GPU | Build-time |
 | `grasp_max_attempts` | `3` | `plan_grasp` re-plans when a leg fails its check, up to this many times | Plan-time |
 | `grasp_position_tolerance` | `0.005` | How far (m) a `plan_grasp` leg may end from its pose | Plan-time |

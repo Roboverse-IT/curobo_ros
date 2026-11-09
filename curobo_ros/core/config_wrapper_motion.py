@@ -49,8 +49,10 @@ class ConfigWrapperMotion(ConfigWrapper):
         super().__init__(node, robot)
 
         # v2 trajopt / IK / batch tunables
-        self.num_ik_seeds = 32
-        self.num_trajopt_seeds = 12
+        self.num_ik_seeds = (int(node.get_parameter('num_ik_seeds').value)
+                             if node.has_parameter('num_ik_seeds') else 32)
+        self.num_trajopt_seeds = (int(node.get_parameter('num_trajopt_seeds').value)
+                                  if node.has_parameter('num_trajopt_seeds') else 12)
         # ROS param 'use_cuda_graph' (default True), overridable via the
         # CUROBO_USE_CUDA_GRAPH env var. Disabling avoids the MPC->Classic
         # captured-graph replay segfault at the cost of per-plan latency.

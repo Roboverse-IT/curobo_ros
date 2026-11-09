@@ -176,6 +176,10 @@ class UnifiedPlannerNode(Node):
         # Goal-set size the MotionPlanner is built for: plan_grasp needs at least
         # the number of grasp candidates it is given. 1 keeps today's planner.
         self.declare_parameter('max_goalset', 1)
+        # Seeds the MotionPlanner optimizes in parallel. Plan time grows with the trajopt
+        # seeds (Orin: 12 -> 5.8 s, 4 -> 2.0 s per plan); fewer seeds, fewer alternatives.
+        self.declare_parameter('num_trajopt_seeds', 12)
+        self.declare_parameter('num_ik_seeds', 32)
         # Joint-space plans on their own MotionPlanner (see
         # ConfigWrapperMotion.set_motion_gen_config). Costs a second solver set.
         self.declare_parameter('joint_space_own_planner', False)
