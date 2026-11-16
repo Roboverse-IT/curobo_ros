@@ -35,6 +35,9 @@ from curobo.types import JointState
 from curobo.sphere_fit import SphereFitType, estimate_sphere_count
 
 from curobo_msgs.srv import AttachObject, RemoveObject
+from curobo_ros.core.attached_sphere_viz import attached_sphere_markers, spheres_in_parent
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from visualization_msgs.msg import MarkerArray
 
 ATTACH_LINK = "attached_object"
 
@@ -54,8 +57,13 @@ class AttachmentServices:
         self.node = node
         self.config_wrapper = config_wrapper
         self._attached = {}  # attach link -> name of the obstacle attached to it
+        self._sphere_frames = {}  # attach link -> (frame, spheres) of <node>/attached_spheres
 
         name = node.get_name()
+        # Latched: a viewer started later still gets what is attached now.
+        self.attached_spheres_pub = node.create_publisher(
+            MarkerArray, f'{name}/attached_spheres',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.attach_object_srv = node.create_service(
             AttachObject, f'{name}/attach_object', self._attach_object_callback)
         self.detach_object_srv = node.create_service(
@@ -196,8 +204,31 @@ class AttachmentServices:
                 link, am.kinematics_params.get_link_spheres(link))
             self._attached[link] = object_name
             self._apply_to_solvers(object_name)
+            self._sphere_frames[link] = self._spheres_for_viz(am, link)
+        self._publish_attached_spheres()
         self.node.get_logger().info(
             f"Attached '{object_name}' to link '{link}'")
+
+    @staticmethod
+    def _spheres_for_viz(am, link):
+        """
+        Return (frame, spheres) of ``link``'s fitted spheres for the viz.
+
+        In its parent's frame when a fixed joint ties it there: attached_object_* is not in
+        the robot's TF, its parent is.
+        """
+        spheres = am.kinematics_params.get_link_spheres(link).cpu().tolist()
+        kc = am._kinematics.kinematics_config
+        idx = kc.link_name_to_idx_map[link]
+        names = {i: n for n, i in kc.link_name_to_idx_map.items()}
+        parent = int(kc.link_map[idx])
+        if int(kc.joint_map[idx]) != -1 or parent not in names:
+            return link, [s for s in spheres if s[3] > 0]
+        return names[parent], spheres_in_parent(spheres, kc.fixed_transforms[idx].cpu().tolist())
+
+    def _publish_attached_spheres(self):
+        self.attached_spheres_pub.publish(
+            attached_sphere_markers(self._sphere_frames, self.node.get_clock().now().to_msg()))
 
     @staticmethod
     def _link_pose(kin, q, link):
@@ -366,6 +397,8 @@ class AttachmentServices:
                     and released not in obstacle_names):
                 self._set_world_copy(released, True)
             self._apply_to_solvers(released)
+            self._sphere_frames.pop(link, None)
+        self._publish_attached_spheres()
         self.node.get_logger().info(f"Detached '{released}' from '{link}'")
         return released or ""
 
