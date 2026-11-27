@@ -339,12 +339,15 @@ class UnifiedPlannerNode(Node):
 
         # Grasp pipeline: goalset -> approach -> grasp -> lift, planned (and with
         # execute, run) in one goal. Its own group: it plans on the shared
-        # MotionPlanner under gpu_lock, like generate_trajectory.
+        # MotionPlanner under gpu_lock, like generate_trajectory. Cancels are
+        # accepted: a goal its client gave up on stops at its next attempt or leg
+        # instead of holding the GPU while the client's next request waits.
         self._grasp_action_server = ActionServer(
             self,
             GraspPlan,
             f'{self.get_name()}/plan_grasp',
             execute_callback=self.grasp_callback,
+            cancel_callback=self.grasp_cancel_callback,
             callback_group=MutuallyExclusiveCallbackGroup(),
         )
 
@@ -901,6 +904,7 @@ class UnifiedPlannerNode(Node):
         goal = goal_handle.request
         result_msg = GraspPlan.Result()
         claimed = False
+        received = time.monotonic()
         try:
             if goal.execute and goal.time_dilation_factor not in (0.0, 1.0):
                 raise ValueError(
@@ -916,19 +920,31 @@ class UnifiedPlannerNode(Node):
                 self._ensure_exclusive_graph_key('motion')
                 if self.motion_planner is None:
                     self._warmup_classic()
-                _, start_state = self._resolve_start_state(goal)
-                self.refresh_perception_world()
-                legs, goal_index, message = self.grasp_planner.plan(start_state, goal)
+                stop = self._grasp_stop(goal_handle, received)
+                reason = stop()
+                if reason:
+                    legs, goal_index, message = None, -1, f"Grasp planning stopped: {reason}"
+                else:
+                    _, start_state = self._resolve_start_state(goal)
+                    self.refresh_perception_world()
+                    legs, goal_index, message = self.grasp_planner.plan(
+                        start_state, goal, stop=stop)
             result_msg.message = message
             if legs is None:
                 self.get_logger().error(message)
-                goal_handle.abort()
+                if goal_handle.is_cancel_requested:
+                    goal_handle.canceled()
+                else:
+                    goal_handle.abort()
                 return result_msg
             self.grasp_planner.fill_result(result_msg, legs, goal_index, goal)
             if goal.execute and not self.grasp_planner.execute(
                     self.robot_context, legs, goal, goal_handle):
                 result_msg.message = "Grasp execution failed or was canceled"
-                goal_handle.abort()
+                if goal_handle.is_cancel_requested:
+                    goal_handle.canceled()
+                else:
+                    goal_handle.abort()
                 return result_msg
             result_msg.success = True
             self.get_logger().info(message)
@@ -944,6 +960,25 @@ class UnifiedPlannerNode(Node):
                 with self._goal_lock:
                     self._goal_active = False
         return result_msg
+
+    def _grasp_stop(self, goal_handle, received):
+        """The stop callable of a grasp goal: a reason once its client canceled it, or
+        once planning_time_budget (s, 0 = none) has passed since the goal arrived (the
+        time it waited for the GPU counts: its client's timeout runs from the send)."""
+        budget = float(self.get_parameter('planning_time_budget').value)
+
+        def stop():
+            if goal_handle.is_cancel_requested:
+                return "goal canceled"
+            if budget > 0.0 and time.monotonic() - received >= budget:
+                return f"planning_time_budget {budget:.0f} s spent"
+            return None
+        return stop
+
+    def grasp_cancel_callback(self, goal_handle):
+        """Accept: planning stops at its next check; a running execution stops the robot."""
+        self.get_logger().info("Grasp goal cancel requested")
+        return rclpy.action.CancelResponse.ACCEPT
 
     def set_planner_callback(self, request: SetPlanner.Request, response: SetPlanner.Response):
         try:

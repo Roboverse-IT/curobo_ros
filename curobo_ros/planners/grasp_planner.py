@@ -25,7 +25,10 @@ on the node's shared MotionPlanner. Restored from will-44's GraspPlanner
   or fails its check, the next candidate is tried;
 - on a robot with more than one tool frame, ``grasp_tool_frames`` grasp together
   (candidate g of each) and ``hold_tool_frames`` hold (planners/hold.py): the same
-  legs, the holding arms frozen in every leg and every leg re-checked.
+  legs, the holding arms frozen in every leg and every leg re-checked;
+- ``plan(..., stop=...)``: a callable checked before every attempt, approach
+  solution and leg; when it returns a reason (goal canceled, planning time
+  budget spent) planning ends there and plan() returns no legs with that reason.
 
 Needs ``apply_curobo_patches`` (fix 4, ``core/curobo_patches.py``): without it
 cuRobo v0.8.0's plan_grasp fails and leaves the IK unusable.
@@ -65,12 +68,23 @@ def _angle(qa, qb) -> float:
     return 2.0 * math.acos(min(1.0, dot))
 
 
+class Stopped(Exception):
+    """Planning ended early by the ``stop`` callable of plan()."""
+
+
 class GraspPlanner:
     """Plans (and optionally executes) a grasp; checks every leg it returns."""
 
     def __init__(self, node, config_wrapper):
         self.node = node
         self.config_wrapper = config_wrapper
+        self._stop = None
+
+    def _halt(self) -> None:
+        """Raise Stopped when the stop callable gives a reason."""
+        reason = self._stop() if self._stop is not None else None
+        if reason:
+            raise Stopped(reason)
 
     @property
     def motion_planner(self):
@@ -81,10 +95,21 @@ class GraspPlanner:
     # Planning
     # ------------------------------------------------------------------
 
-    def plan(self, start_state: JointState, goal):
+    def plan(self, start_state: JointState, goal, stop=None):
         """Plan with retries. Returns (legs, goal_index, message): ``legs`` maps
         each planned leg to (joint_names, positions [T, dof] tensor), or is None
-        when no attempt passed the checks."""
+        when no attempt passed the checks or ``stop`` ended planning."""
+        self._stop = stop
+        self._timing = None
+        try:
+            return self._plan(start_state, goal)
+        except Stopped as reason:
+            self._log_timing(f"stopped: {reason}")
+            return None, -1, f"Grasp planning stopped: {reason}"
+        finally:
+            self._stop = None
+
+    def _plan(self, start_state: JointState, goal):
         mp = self.motion_planner
         frames = list(mp.tool_frames)
         if len(frames) != 1:
@@ -109,6 +134,7 @@ class GraspPlanner:
         nearest = self.node.get_parameter('pose_goal_selection').value == 'minimal_motion'
         message = ""
         for attempt in range(1, attempts + 1):
+            self._halt()
             if nearest:
                 result = self._plan_minimal_motion(start_state, goal, frames[0])
             else:
@@ -222,6 +248,7 @@ class GraspPlanner:
         once for every candidate in ``order``. Stops when planning_time_budget is spent."""
         found = {}
         for g in order:
+            self._halt()
             t0 = time.monotonic()
             solutions, distance, margin = solve(g)
             self._timing["ik"] += time.monotonic() - t0
@@ -236,6 +263,7 @@ class GraspPlanner:
             for g in round_:
                 if tried == GRASP_TRIES:
                     return
+                self._halt()
                 if tried and not hold.budget_left(self.node, started):
                     failures.append("planning_time_budget spent")
                     return
@@ -263,6 +291,7 @@ class GraspPlanner:
             legs = []
         last = approach
         for leg, axis, in_tool_frame in legs:
+            self._halt()
             p, q_target = targets[leg]
             t0 = time.monotonic()
             result = self._linear(frame, Pose.from_list(p + q_target), axis, in_tool_frame,
@@ -308,6 +337,7 @@ class GraspPlanner:
         started = time.monotonic()
         message = ""
         for attempt in range(1, attempts + 1):
+            self._halt()
             if attempt > 1 and not hold.budget_left(self.node, started):
                 message += " (planning_time_budget spent)"
                 break
@@ -439,6 +469,7 @@ class GraspPlanner:
             legs = []
         last = approach
         for leg, axis, in_tool_frame in legs:
+            self._halt()
             poses = {f: Pose.from_list(sum(self._targets(goal, g, f, cand[f][g])[leg], []))
                      for f in grasping}
             start = self._end(last)
@@ -720,7 +751,8 @@ class GraspPlanner:
         robot_context.set_command(names, vel, zeros, pos)
         robot_context.send_trajectrory()
         while robot_context.get_progression() < 1.0:
-            if goal_handle is not None and not goal_handle.is_active:
+            if goal_handle is not None and (
+                    not goal_handle.is_active or goal_handle.is_cancel_requested):
                 robot_context.stop_robot()
                 return False
             self._publish(goal_handle, phase,
