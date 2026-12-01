@@ -24,7 +24,7 @@ PLANNING_WORLD = {
 }
 
 
-def _profiles(tmp_path, cache=6):
+def _profiles(tmp_path, cache=6, links="gripper"):
     path = tmp_path / "profiles.yaml"
     path.write_text(yaml.safe_dump({
         "collision_cache_cuboid": cache,
@@ -32,7 +32,7 @@ def _profiles(tmp_path, cache=6):
         "planning_world": {"cuboid": PLANNING_WORLD},
         "groups": {"bin_a": {"pattern": "^bin_a_"}, "bin_b": {"pattern": "^bin_b_"},
                    "top": {"pattern": "^top_", "operable": False}},
-        "selection": {"links": "gripper", "margin_m": 0.05, "up_m": 0.3},
+        "selection": {"links": links, "margin_m": 0.05, "up_m": 0.3},
     }))
     return SceneProfiles(str(path))
 
@@ -93,7 +93,7 @@ class _Kinematics:
 
     joint_names = ["x"]
     kinematics_config = SimpleNamespace(
-        link_spheres=torch.zeros(2, 4),
+        link_spheres=torch.zeros(2, 4), link_name_to_idx_map={"hand": 0, "finger": 1},
         get_sphere_index_from_link_name=lambda link: torch.tensor([{"hand": 0, "finger": 1}[link]]))
 
     def compute_kinematics(self, state):
@@ -116,3 +116,11 @@ def test_a_trajectory_is_measured_against_every_full_world_cuboid(tmp_path):
     # Switched off (attached, disabled): not checked.
     clear, _ = profiles.validate(_Kinematics(), torch.tensor([[0.95]]), world, off=FULL)
     assert clear == float("inf")
+
+
+def test_the_start_and_goal_select_by_their_link_spheres_as_lists_or_tensors(tmp_path):
+    profiles = _profiles(tmp_path, links="finger")
+    # The finger at x 1.15 (y 0, z 0.1): in bin_a's envelope grown by the margin; the hand is not checked.
+    assert profiles.operative(_Kinematics(), torch.tensor([1.05])) == ["bin_a"]
+    assert profiles.operative(_Kinematics(), [0.0], goal_q=[1.05]) == ["bin_a"]
+    assert profiles.operative(_Kinematics(), torch.tensor([0.0]), targets=[[1.15, 0.5, 0.1]]) == ["bin_b"]

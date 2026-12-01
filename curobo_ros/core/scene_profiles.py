@@ -148,8 +148,9 @@ class SceneProfiles:
                     except Exception:  # a link without spheres
                         pass
             self._sphere_index = torch.tensor(sorted(set(idx)), dtype=torch.long)
-        q = torch.as_tensor(qs, dtype=torch.float32, device=kc.link_spheres.device).view(
-            -1, len(kinematics.joint_names))
+        # Each configuration a list or a tensor (the node's start state is one).
+        q = torch.stack([torch.as_tensor(x, dtype=torch.float32, device=kc.link_spheres.device).reshape(-1)
+                         for x in qs])
         state = kinematics.compute_kinematics(
             JointState.from_position(q, joint_names=list(kinematics.joint_names)))
         s = state.robot_spheres.view(q.shape[0], -1, 4)[:, self._sphere_index.to(q.device)].reshape(-1, 4)
