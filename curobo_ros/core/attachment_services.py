@@ -125,7 +125,7 @@ class AttachmentServices:
 
     def attach(self, object_name: str, grasp_end_state: JointState,
                link: str = ATTACH_LINK, fit_type=None, num_spheres: int = 0,
-               obstacle=None) -> None:
+               obstacle=None, spheres=None) -> None:
         """Fit + attach the named scene obstacle to the arm at the given config.
 
         The obstacle is fetched from the ObstacleManager's authoritative Scene
@@ -145,6 +145,9 @@ class AttachmentServices:
         from its geometry as read, not from the copy padded for the SDF kernel.
         ``obstacle`` given: that geometry (a payload, not a scene obstacle) is
         attached under ``object_name``, and there is no world copy to switch off.
+        ``spheres`` given ([[x, y, z, r], ...] in the frame of the obstacle's pose):
+        they are attached as they are, nothing is fitted; more than the link
+        allocates raises.
 
         The spheres are fitted in the world and moved into the attach link's
         frame here, at ``grasp_end_state``. cuRobo v0.8.0's attach writes
@@ -159,6 +162,7 @@ class AttachmentServices:
                 "docs/tutorials/03-collision-objects.md)."
             )
         obstacle_manager = self.config_wrapper.obstacle_manager
+        given = [list(s) for s in spheres] if spheres is not None else []
         in_scene = obstacle is None
         if in_scene:
             scene = obstacle_manager.get_scene()
@@ -177,22 +181,30 @@ class AttachmentServices:
             # motions against exactly that model. So cap, and say so.
             n_slots = am.kinematics_params.get_sphere_index_from_link_name(
                 link).shape[0]
-            n_needed = num_spheres if num_spheres > 0 else self._estimate_sphere_need(obstacle)
-            if n_needed > n_slots:
-                self.node.get_logger().warn(
-                    f"Attached object '{object_name}' needs about {n_needed} "
-                    f"collision spheres but link '{link}' allocates only "
-                    f"{n_slots}: its collision model is a coarse approximation "
-                    f"that may not cover corners or protrusions. Raise "
-                    f"'extra_collision_spheres.{link}' in the robot YAML "
-                    f"before planning with this payload on real hardware."
-                )
-            # Only cap when the estimate exceeds the budget; below it, let the
-            # estimate stand so a small object isn't padded to the full slot
-            # count. n_needed == 0 means the estimate failed -> fall back.
-            n_fit = min(n_needed, n_slots) if n_needed > 0 else n_slots
-            fit = {} if fit_type is None else {'sphere_fit_type': fit_type}
-            spheres = am.fit_spheres([obstacle], num_spheres=n_fit, **fit)
+            if given:
+                if len(given) > n_slots:
+                    raise ValueError(
+                        f"'{object_name}' comes with {len(given)} collision spheres "
+                        f"but link '{link}' allocates {n_slots}")
+                spheres = self._place_spheres(obstacle.pose, given).to(
+                    am.kinematics_params.get_link_spheres(link).device)
+            else:
+                n_needed = num_spheres if num_spheres > 0 else self._estimate_sphere_need(obstacle)
+                if n_needed > n_slots:
+                    self.node.get_logger().warn(
+                        f"Attached object '{object_name}' needs about {n_needed} "
+                        f"collision spheres but link '{link}' allocates only "
+                        f"{n_slots}: its collision model is a coarse approximation "
+                        f"that may not cover corners or protrusions. Raise "
+                        f"'extra_collision_spheres.{link}' in the robot YAML "
+                        f"before planning with this payload on real hardware."
+                    )
+                # Only cap when the estimate exceeds the budget; below it, let the
+                # estimate stand so a small object isn't padded to the full slot
+                # count. n_needed == 0 means the estimate failed -> fall back.
+                n_fit = min(n_needed, n_slots) if n_needed > 0 else n_slots
+                fit = {} if fit_type is None else {'sphere_fit_type': fit_type}
+                spheres = am.fit_spheres([obstacle], num_spheres=n_fit, **fit)
             am.update(self._to_link_frame(am._kinematics, grasp_end_state, link, spheres),
                       grasp_end_state, link_name=link)
             if in_scene and object_name not in obstacle_manager.obstacle_names:
@@ -207,7 +219,23 @@ class AttachmentServices:
             self._sphere_frames[link] = self._spheres_for_viz(am, link)
         self._publish_attached_spheres()
         self.node.get_logger().info(
-            f"Attached '{object_name}' to link '{link}'")
+            f"Attached '{object_name}' to link '{link}'"
+            + (f" ({len(given)} given spheres)" if given else ""))
+
+    @staticmethod
+    def _place_spheres(pose, spheres):
+        """Spheres [[x, y, z, r], ...] in the frame of ``pose`` ([x, y, z, qw, qx, qy, qz])
+        as world-frame spheres [n, 4]."""
+        local = torch.as_tensor(spheres, dtype=torch.float32).reshape(-1, 4)
+        w, x, y, z = (float(v) for v in pose[3:7])
+        rot = torch.tensor([
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ])
+        world = local.clone()
+        world[:, :3] = local[:, :3] @ rot.T + torch.tensor([float(v) for v in pose[:3]])
+        return world
 
     @staticmethod
     def _spheres_for_viz(am, link):
@@ -417,10 +445,14 @@ class AttachmentServices:
             name, obstacle = request.object_name, None
             if not name:
                 name, obstacle = self.payload(request, state)
+            flat = list(request.spheres)
+            if len(flat) % 4:
+                raise ValueError(f"spheres has {len(flat)} values, not x y z r per sphere")
             self.attach(name, state,
                         link=request.attach_link or ATTACH_LINK,
                         fit_type=_SPHERE_FIT.get(request.sphere_fit_type),
-                        num_spheres=request.num_spheres, obstacle=obstacle)
+                        num_spheres=request.num_spheres, obstacle=obstacle,
+                        spheres=[flat[i:i + 4] for i in range(0, len(flat), 4)])
             response.success = True
             response.message = f"Attached '{name}'"
         except Exception as e:

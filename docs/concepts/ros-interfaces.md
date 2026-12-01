@@ -147,6 +147,7 @@ Types: `curobo_msgs/srv/AttachObject` and `std_srvs/srv/Trigger`. Attaches an ex
 | `attach_link` | `string` | Empty = `attached_object`. A robot with one attach link per arm names it here |
 | `sphere_fit_type` | `int8` | `FIT_DEFAULT=0` (the library default, MorphIt), `FIT_SURFACE=1`, `FIT_VOXEL=2`, `FIT_MORPHIT=3` |
 | `num_spheres` | `int32` | `0` = estimated from the geometry; either way capped at the link's sphere budget |
+| `spheres` | `float64[]` | Collision spheres given instead of fitted: x y z radius per sphere, in the frame of `pose` (or of the named obstacle's pose). Empty = fitted as above; more than the link's budget fails the attach |
 | `start_pose` | `sensor_msgs/JointState` | Configuration the object is attached at, in `joint_names` order. Empty = the robot's current one |
 
 With `object_name` empty, the payload is the geometry the request describes: `type` and `dimensions` as in `add_object`, `pose` in `header.frame_id` (empty = the robot base; otherwise a robot link fixed to a tool frame, e.g. the gripper), `mesh_file_path` absolute for a mesh. It is attached as `payload@<attach link>` and has no world copy. The spheres are fitted in the world and moved into the attach link's frame at the attach configuration. An obstacle read from USD is fitted from its geometry as read, not from the copy widened for the SDF kernel. The fitted spheres reach every solver: `ik` / `ik_batch` answers account for the payload.

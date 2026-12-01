@@ -44,6 +44,7 @@ from curobo_ros.core.locked_joints import (
 from curobo_ros.robot.robot_context import RobotContext
 from curobo_ros.core.config_wrapper_motion import ConfigWrapperMotion
 from curobo_ros.core.attachment_services import AttachmentServices
+from curobo_ros.core.scene_profiles import SceneProfiles
 from curobo_ros.core.ik_services import IKServices
 from curobo_ros.core.fk_services import FKServices
 from curobo_ros.core.time_dilation import check_factor, dilate
@@ -210,10 +211,23 @@ class UnifiedPlannerNode(Node):
         # Robots with several tool frames: the smallest distance (m) between their arms
         # along a plan (planners/hold.py, arm_gap); a closer plan fails. 0 = no check.
         self.declare_parameter('arm_clearance_m', 0.0)
+        # A file of scene profiles (core/scene_profiles.py): the MotionPlanner plans each request on
+        # a reduced copy of the static world, and a trajectory reaching closer than 0 to the full
+        # world is refused. Empty = plan on the full world.
+        self.declare_parameter('scene_profiles_file', '')
 
         # Single shared context for every solver (robot + obstacles + scene +
         # collision cache). The MPC solver is built lazily from this same context.
         self.config_wrapper_motion = ConfigWrapperMotion(self, self.robot_context)
+
+        # Before any MotionPlanner exists: it is built on a profile, with the profiles' cache.
+        profiles_file = self.get_parameter('scene_profiles_file').value
+        self.scene_profiles = SceneProfiles(profiles_file) if profiles_file else None
+        self._profile_operative = []
+        if self.scene_profiles is not None:
+            self.get_logger().info(
+                f"Scene profiles from {profiles_file}: {len(self.scene_profiles.groups)} groups, "
+                f"cuboid cache {self.scene_profiles.cache_cuboid}")
 
         # Adopt the canonical joint order/DOF into the RobotContext descriptor now
         # that the kinematics exist (RobotContext is built before the kin model).
@@ -460,9 +474,11 @@ class UnifiedPlannerNode(Node):
                 "solvers see analytic primitives ONLY, no camera obstacles",
                 throttle_duration_sec=5.0)
 
+        planner_scene = (scene if self.scene_profiles is None
+                         else self.profile_scene(getattr(scene, 'voxel', None)))
         for planner in (self.motion_planner, self.joint_space_motion_planner):
             if planner is not None:
-                planner.update_world(scene)
+                planner.update_world(planner_scene)
 
         # Reactive controllers each own their collision model; delegate to the
         # controller's update_world() override (no node dependency on internals).
@@ -476,6 +492,105 @@ class UnifiedPlannerNode(Node):
         # update_world reloads every obstacle switched on: switch the ones
         # recorded as off back off (no-op when there are none).
         self.apply_obstacle_states()
+
+    # ------------------------------------------------------------------
+    # Scene profiles (core/scene_profiles.py)
+    # ------------------------------------------------------------------
+
+    def profile_scene(self, voxel=None):
+        """The MotionPlanners' world with scene profiles: the profile of the last request,
+        with the perception layer ``voxel`` when given."""
+        obstacle_manager = self.config_wrapper_motion.obstacle_manager
+        return self.scene_profiles.scene(obstacle_manager, self._profile_operative, voxel)[0]
+
+    def _perception_voxel(self):
+        """The perception ESDF layer the solvers get (see update_all_solvers_world), or None."""
+        obstacle_manager = self.config_wrapper_motion.obstacle_manager
+        if (not self.get_parameter('push_esdf_to_solvers').value
+                or obstacle_manager.collision_cache["voxel"] is None):
+            return None
+        return getattr(obstacle_manager.get_scene(), 'voxel', None)
+
+    def _active_q(self, state):
+        """A cuRobo JointState as configurations [k, dof] in the planner's joint order."""
+        kin = self.motion_planner.kinematics
+        if getattr(state, 'joint_names', None):
+            state = kin.get_active_js(state)
+        return state.position.reshape(-1, kin.get_dof())
+
+    def load_profile(self, start_state, goal_q=None, targets=()):
+        """With scene profiles: the profile of a request (its start, joint goal and target
+        points) into the MotionPlanners. No-op without. Call under gpu_lock."""
+        if self.scene_profiles is None:
+            return
+        obstacle_manager = self.config_wrapper_motion.obstacle_manager
+        if not self.scene_profiles.applies(obstacle_manager):
+            raise RuntimeError(
+                "scene profiles: the static world is not the one they stand for (switched?)")
+        kin = self.motion_planner.kinematics
+        operative = self.scene_profiles.operative(
+            kin, self._active_q(start_state)[0], goal_q, targets)
+        scene, kept = self.scene_profiles.scene(obstacle_manager, operative, self._perception_voxel())
+        if kept != operative:
+            self.get_logger().warn(
+                f"Scene profile: {operative} operative, the cache holds {kept}; the others are cubes")
+        start = time.perf_counter()
+        for planner in (self.motion_planner, self.joint_space_motion_planner):
+            if planner is not None:
+                planner.update_world(scene)
+        self._profile_operative = kept
+        self.apply_obstacle_states()
+        self.get_logger().info(
+            f"Scene profile {'+'.join(kept) or '-'}: {len(scene.cuboid)} cuboids "
+            f"({(time.perf_counter() - start) * 1000:.0f} ms)")
+
+    def check_on_full_scene(self, positions, ignore_links=(), ignore_obstacles=()):
+        """With scene profiles: None when the trajectory (configurations [..., dof] in the
+        planner's joint order) keeps clear of the full world, else why not. None without
+        profiles. ``ignore_links``: robot links whose spheres are not checked;
+        ``ignore_obstacles``: obstacles not checked (besides the ones switched off)."""
+        if self.scene_profiles is None:
+            return None
+        kin = self.motion_planner.kinematics
+        clearance, nearest = self.scene_profiles.validate(
+            kin, positions.reshape(-1, kin.get_dof()), self.config_wrapper_motion.obstacle_manager,
+            self._obstacles_off() | set(ignore_obstacles), ignore_links)
+        if clearance >= 0.0:
+            self.get_logger().info(
+                f"Full scene check: clear by {clearance * 1000:.1f} mm (nearest {nearest})")
+            return None
+        return (f"the trajectory planned on the scene profile reaches {-clearance * 1000:.1f} mm "
+                f"into {nearest} of the full scene")
+
+    def _check_grasp_on_full_scene(self, legs, goal):
+        """check_on_full_scene for a grasp's legs. The grasp and lift legs are planned with the
+        grasp contact links out of collision (they may touch the object grasped, as may the
+        object to attach): those are left out there, as the planner left them out."""
+        contact = list(self.motion_planner.kinematics.config.kinematics_config.grasp_contact_link_names or [])
+        attached = [goal.attach_object_name] if getattr(goal, 'attach_object_name', '') else []
+        for leg, (_, q, _) in legs.items():
+            touching = leg in ('grasp', 'lift')
+            problem = self.check_on_full_scene(
+                q, contact if touching else (), attached if touching else ())
+            if problem:
+                return f"{leg} leg: {problem}"
+        return None
+
+    @staticmethod
+    def _request_targets(request):
+        """Target points [[x, y, z], ...] of a trajectory request: its pose goals."""
+        poses = list(getattr(request, 'target_poses', []) or [])
+        if not poses and not list(getattr(request, 'target_joint_positions', []) or []):
+            poses = [request.target_pose]
+        return [[p.position.x, p.position.y, p.position.z] for p in poses]
+
+    def _plan_open_loop(self, planner, start_state, request, config):
+        """planner.plan on the request's scene profile (SinglePlanner.plan checks the
+        trajectory on the full scene before it reaches the robot context)."""
+        if self.scene_profiles is not None and isinstance(planner, SinglePlanner):
+            joints = list(getattr(request, 'target_joint_positions', []) or [])
+            self.load_profile(start_state, joints or None, self._request_targets(request))
+        return planner.plan(start_state, request, config, self.robot_context)
 
     def _solvers(self):
         """Every cuRobo solver that exists and receives the world (the ones
@@ -733,7 +848,7 @@ class UnifiedPlannerNode(Node):
             # execute-action path). Without this, the camera callback's
             # mapper.integrate() races the capture -> cudaErrorStreamCaptureInvalidated.
             with self.gpu_lock:
-                result = planner.plan(start_state, request, config, self.robot_context)
+                result = self._plan_open_loop(planner, start_state, request, config)
 
             response.success = result.success
             response.message = result.message
@@ -852,7 +967,7 @@ class UnifiedPlannerNode(Node):
                     # First plan captures the MotionGen CUDA graph — hold the
                     # lock so a concurrent depth integrate can't invalidate it.
                     with self.gpu_lock:
-                        result = planner.plan(start_state, goal, config, self.robot_context)
+                        result = self._plan_open_loop(planner, start_state, goal, config)
                     if not result.success:
                         self.get_logger().error(
                             f"Planning failed in execute path: {result.message}")
@@ -927,8 +1042,14 @@ class UnifiedPlannerNode(Node):
                 else:
                     _, start_state = self._resolve_start_state(goal)
                     self.refresh_perception_world()
+                    self.load_profile(start_state, targets=[
+                        [p.position.x, p.position.y, p.position.z] for p in goal.grasp_candidates])
                     legs, goal_index, message = self.grasp_planner.plan(
                         start_state, goal, stop=stop)
+                    if legs is not None and self.scene_profiles is not None:
+                        problem = self._check_grasp_on_full_scene(legs, goal)
+                        if problem:
+                            legs, goal_index, message = None, -1, f"Grasp refused: {problem}"
             result_msg.message = message
             if legs is None:
                 self.get_logger().error(message)

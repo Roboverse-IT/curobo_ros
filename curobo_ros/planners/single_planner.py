@@ -295,6 +295,14 @@ class SinglePlanner(TrajectoryPlanner):
                 if problem is not None:
                     return PlannerResult(success=False, message=f"Planning failed: {problem}")
 
+            # A node planning on scene profiles (core/scene_profiles.py) checks the trajectory on
+            # the full world here, before it reaches the robot context: refused, it goes nowhere.
+            full_scene_check = getattr(self.node, 'check_on_full_scene', None)
+            if full_scene_check is not None:
+                problem = full_scene_check(self.planned_trajectory.position)
+                if problem is not None:
+                    return PlannerResult(success=False, message=f"Planning failed: {problem}")
+
             # v2: position shape can be [B, T, D] — count waypoints on horizon dim.
             _pos = self.planned_trajectory.position
             num_wp = _pos.shape[-2] if _pos.ndim >= 2 else len(_pos)

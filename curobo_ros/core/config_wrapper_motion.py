@@ -129,6 +129,12 @@ class ConfigWrapperMotion(ConfigWrapper):
         # layer aliases the solver's buffer onto our ESDF tensor, which the first
         # update_world then clears to "solid". See primitives_only_scene().
         scene = self.obstacle_manager.primitives_only_scene()
+        collision_cache = self.collision_cache
+        profiles = getattr(node, 'scene_profiles', None)
+        if profiles is not None:
+            # Built on a profile, with the profiles' cache (see core/scene_profiles.py).
+            scene = profiles.default_scene(self.obstacle_manager)
+            collision_cache = dict(collision_cache, cuboid=profiles.cache_cuboid)
         collision_activation_distance = node.get_parameter(
             'collision_activation_distance'
         ).get_parameter_value().double_value
@@ -142,7 +148,7 @@ class ConfigWrapperMotion(ConfigWrapper):
             orientation_tolerance=self.orientation_tolerance,
             use_cuda_graph=self.use_cuda_graph,
             self_collision_check=self.self_collision_check,
-            collision_cache=self.collision_cache,
+            collision_cache=collision_cache,
             optimizer_collision_activation_distance=collision_activation_distance,
             max_batch_size=self.max_batch_size,
             multi_env=self.multi_env,
@@ -171,6 +177,8 @@ class ConfigWrapperMotion(ConfigWrapper):
     def update_world_config(self, node):
         """Push the current Scene into all active solvers."""
         scene = self.obstacle_manager.get_scene()
+        if getattr(node, 'scene_profiles', None) is not None:
+            scene = node.profile_scene()
         for planner in (getattr(node, 'motion_planner', None),
                         getattr(node, 'joint_space_motion_planner', None)):
             if planner is not None:
